@@ -21,8 +21,9 @@ from enum import Enum
 # Initialize the MCP server
 mcp = FastMCP("ravenstack_mcp")
 
-# Vault path from environment variable
+# Vault path from environment variable - resolved once at startup for security
 VAULT_PATH = os.environ.get("RAVENSTACK_VAULT_PATH", "/home/sirboydimus/Ravenstack")
+VAULT_PATH_RESOLVED = Path(VAULT_PATH).resolve()
 
 # Response format enum
 class ResponseFormat(str, Enum):
@@ -198,9 +199,11 @@ def search_vault_files(query: str, limit: int = 10) -> list[dict]:
 
     In a production system, this would use the LanceDB + BM25 + vector index.
     For now, we do a basic text search across markdown files.
+
+    Security: Uses resolved vault path consistently.
     """
     results = []
-    vault = Path(VAULT_PATH)
+    vault = VAULT_PATH_RESOLVED  # Use resolved path
 
     # Search in key directories
     search_dirs = [
@@ -221,6 +224,12 @@ def search_vault_files(query: str, limit: int = 10) -> list[dict]:
 
         for file_path in dir_path.rglob("*.md"):
             try:
+                # Security: verify file is within vault
+                try:
+                    file_path.resolve().relative_to(vault)
+                except ValueError:
+                    continue  # Skip files outside vault
+
                 content = file_path.read_text(encoding='utf-8').lower()
                 if query_lower in content:
                     # Find context around the match
@@ -239,7 +248,7 @@ def search_vault_files(query: str, limit: int = 10) -> list[dict]:
                             })
 
                     if matched_lines:
-                        rel_path = str(file_path.relative_to(vault))
+                        rel_path = str(file_path.resolve().relative_to(vault))
                         results.append({
                             'file': rel_path,
                             'matches': matched_lines[:3],  # Limit to 3 matches per file
@@ -279,46 +288,71 @@ def format_search_result(result: dict, query: str, response_format: ResponseForm
     return '\n'.join(lines)
 
 def get_piece_content(piece_id: str) -> str:
-    """Get the full content of a piece (file or section)."""
-    vault = Path(VAULT_PATH)
+    """Get the full content of a piece (file or section).
 
-    # If piece_id is a file path
-    file_path = vault / piece_id
-    if file_path.exists() and file_path.is_file():
-        return file_path.read_text(encoding='utf-8')
+    Security: Uses resolved_vault_path to validate all paths are within the vault,
+    preventing directory traversal attacks including symlink bypasses.
+    """
+    # Normalize path separators (handle both Unix and Windows-style paths)
+    normalized_id = piece_id.replace('\\', '/')
 
-    # If piece_id is a note name (without .md extension)
-    if not piece_id.endswith('.md'):
-        piece_id_with_ext = f"{piece_id}.md"
-        file_path = vault / piece_id_with_ext
+    # If piece_id is a file path (contains path separator)
+    if '/' in normalized_id:
+        # Use the secure resolve_vault_path helper
+        try:
+            file_path = resolve_vault_path(normalized_id)
+        except ValueError:
+            raise ValueError(f"Access denied: piece_id '{piece_id}' is outside the vault")
+
         if file_path.exists() and file_path.is_file():
             return file_path.read_text(encoding='utf-8')
+        raise FileNotFoundError(f"Piece not found: {piece_id}")
+    else:
+        # piece_id is a note name (without extension) - search in common locations
+        if not normalized_id.endswith('.md'):
+            piece_id_with_ext = f"{normalized_id}.md"
+        else:
+            piece_id_with_ext = normalized_id
 
-    # Try to find it in common locations
-    for search_dir in ["01-sources", "02-cards", "03-parts", "00-inbox"]:
-        file_path = vault / search_dir / piece_id
-        if file_path.exists() and file_path.is_file():
-            return file_path.read_text(encoding='utf-8')
-        if not piece_id.endswith('.md'):
-            file_path = vault / search_dir / f"{piece_id}.md"
+        for search_dir in ["01-sources", "02-cards", "03-parts", "00-inbox", "04-collisions", "05-projects"]:
+            try:
+                file_path = resolve_vault_path(f"{search_dir}/{piece_id_with_ext}")
+            except ValueError:
+                continue  # Skip paths outside vault
             if file_path.exists() and file_path.is_file():
                 return file_path.read_text(encoding='utf-8')
 
     raise FileNotFoundError(f"Piece not found: {piece_id}")
 
 def add_to_inbox(content: str, source: str, tags: list[str], target_section: str) -> str:
-    """Add knowledge to the vault through the gate."""
-    vault = Path(VAULT_PATH)
-    inbox_path = vault / target_section
+    """Add knowledge to the vault through the gate.
+
+    Security: Uses resolve_vault_path to validate target_section is within the vault,
+    preventing directory traversal attacks including symlink bypasses.
+    """
+    # Normalize path separators
+    normalized_section = target_section.replace('\\', '/')
+
+    # Validate target_section is within the vault using secure helper
+    try:
+        target_path = resolve_vault_path(normalized_section)
+    except ValueError:
+        raise ValueError(f"Access denied: target_section '{target_section}' is outside the vault")
 
     # Ensure the target directory exists
-    inbox_path.mkdir(parents=True, exist_ok=True)
+    target_path.mkdir(parents=True, exist_ok=True)
 
-    # Generate a filename with timestamp
+    # Generate a filename with timestamp - sanitize to prevent path injection
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    safe_source = re.sub(r'[^\w\-_]', '_', source)[:50]
+    safe_source = re.sub(r'[^\w\-._]', '_', source)[:50]  # Allow dots for file extensions
     filename = f"{timestamp}-{safe_source}.md"
-    file_path = inbox_path / filename
+    file_path = target_path / filename
+
+    # Double-check the final file path is within the vault
+    try:
+        file_path.resolve().relative_to(VAULT_PATH_RESOLVED)
+    except ValueError:
+        raise ValueError(f"Access denied: generated file path is outside the vault")
 
     # Create the note content in Obsidian format
     note_content = f"""---
@@ -336,11 +370,11 @@ tags: {', '.join(tags) if tags else '[]'}
 """
 
     file_path.write_text(note_content, encoding='utf-8')
-    return str(file_path.relative_to(vault))
+    return str(file_path.resolve().relative_to(VAULT_PATH_RESOLVED))
 
 def get_parts_inventory(function_filter: Optional[str] = None, limit: int = 20) -> list[dict]:
     """Get the parts inventory from 03-parts/."""
-    vault = Path(VAULT_PATH)
+    vault = VAULT_PATH_RESOLVED  # Use resolved path
     parts_dir = vault / "03-parts"
 
     if not parts_dir.exists():
@@ -350,11 +384,17 @@ def get_parts_inventory(function_filter: Optional[str] = None, limit: int = 20) 
 
     for file_path in parts_dir.glob("*.md"):
         try:
+            # Security: verify file is within vault
+            try:
+                file_path.resolve().relative_to(vault)
+            except ValueError:
+                continue  # Skip files outside vault
+
             content = file_path.read_text(encoding='utf-8')
 
             # Parse frontmatter if present
             part_info = {
-                'file': str(file_path.relative_to(vault)),
+                'file': str(file_path.resolve().relative_to(vault)),
                 'name': file_path.stem,
                 'content': content[:500]  # First 500 chars
             }
@@ -396,7 +436,7 @@ def get_parts_inventory(function_filter: Optional[str] = None, limit: int = 20) 
 
 def get_brain_status() -> dict:
     """Get the current status of the Ravenstack brain."""
-    vault = Path(VAULT_PATH)
+    vault = VAULT_PATH_RESOLVED  # Use resolved path
 
     status = {
         'vault_path': VAULT_PATH,
